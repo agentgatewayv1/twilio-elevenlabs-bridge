@@ -1,0 +1,13 @@
+{
+  "name": "twilio-elevenlabs-bridge",
+  "version": "1.0.0",
+  "description": "WebSocket bridge between Twilio Media Streams and ElevenLabs Conversational AI",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ws": "^8.16.0"
+  }
+}
