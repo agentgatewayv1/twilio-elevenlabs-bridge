@@ -11,48 +11,6 @@ const ELEVENLABS_AGENT_ID = process.env.ELEVENLABS_AGENT_ID || 'agent_6701krv0sw
 
 app.get('/', (req, res) => res.send('Twilio ↔ ElevenLabs Bridge is running.'));
 
-// mulaw to linear16 conversion table
-const MULAW_DECODE_TABLE = new Int16Array(256);
-(function buildMulawTable() {
-  for (let i = 0; i < 256; i++) {
-    let ulaw = ~i & 0xFF;
-    const sign = ulaw & 0x80;
-    const exponent = (ulaw >> 4) & 0x07;
-    const mantissa = ulaw & 0x0F;
-    let sample = ((mantissa << 1) + 33) << exponent;
-    sample -= 33;
-    MULAW_DECODE_TABLE[i] = sign ? -sample : sample;
-  }
-})();
-
-function mulawToLinear16(mulawBuffer) {
-  const pcm = Buffer.alloc(mulawBuffer.length * 2);
-  for (let i = 0; i < mulawBuffer.length; i++) {
-    const sample = MULAW_DECODE_TABLE[mulawBuffer[i]];
-    pcm.writeInt16LE(sample, i * 2);
-  }
-  return pcm;
-}
-
-// linear16 to mulaw conversion
-function linear16ToMulaw(pcmBuffer) {
-  const mulaw = Buffer.alloc(pcmBuffer.length / 2);
-  for (let i = 0; i < mulaw.length; i++) {
-    let sample = pcmBuffer.readInt16LE(i * 2);
-    const sign = sample < 0 ? 0x80 : 0x00;
-    if (sample < 0) sample = -sample;
-    sample = Math.min(sample, 32767);
-    sample += 33;
-    let exponent = 7;
-    for (let exp = 7; exp >= 0; exp--) {
-      if (sample & (1 << (exp + 3))) { exponent = exp; break; }
-    }
-    const mantissa = (sample >> (exponent + 3)) & 0x0F;
-    mulaw[i] = ~(sign | (exponent << 4) | mantissa) & 0xFF;
-  }
-  return mulaw;
-}
-
 wss.on('connection', async (twilioWs) => {
   console.log('[Bridge] Twilio connected');
 
@@ -67,56 +25,72 @@ wss.on('connection', async (twilioWs) => {
       { headers: { 'xi-api-key': ELEVENLABS_API_KEY } }
     );
     const json = await res.json();
-    console.log('[Bridge] ElevenLabs signed URL:', json.signed_url ? 'obtained' : JSON.stringify(json));
-
+    console.log('[Bridge] Signed URL:', json.signed_url ? 'OK' : JSON.stringify(json));
     elevenWs = new WebSocket(json.signed_url);
   } catch (err) {
-    console.error('[Bridge] Failed to get ElevenLabs signed URL:', err);
+    console.error('[Bridge] Failed to connect ElevenLabs:', err);
     twilioWs.close();
     return;
   }
 
   elevenWs.on('open', () => {
-    console.log('[Bridge] ElevenLabs WS connected');
+    console.log('[Bridge] ElevenLabs connected');
     elevenReady = true;
 
-    // Send initial config to ElevenLabs
+    // Tell ElevenLabs we're sending mulaw 8kHz (Twilio's native format)
+    // and ask it to respond in mulaw 8kHz too so no conversion needed
     elevenWs.send(JSON.stringify({
       type: 'conversation_initiation_client_data',
       conversation_config_override: {
         agent: {
-          first_message: "Hi, my name is Ava and I'm calling on behalf of Ryan Hoke. I was hoping to help reschedule something. Is now a good time?",
+          first_message: "Hi, this is Ava calling on behalf of Ryan Hoke. Is now a good time to talk?"
         },
         tts: {
-          voice_id: 'EST9Ui6982FZPSi7gCHi',
+          voice_id: 'EST9Ui6982FZPSi7gCHi'
         }
-      }
+      },
+      custom_llm_extra_body: {},
     }));
 
-    // Flush any queued audio
+    console.log('[Bridge] Sent initiation config to ElevenLabs');
+
     while (audioQueue.length > 0) {
       elevenWs.send(audioQueue.shift());
     }
   });
 
   // ElevenLabs → Twilio
-  elevenWs.on('message', (data) => {
+  elevenWs.on('message', (rawData) => {
     try {
-      const msg = JSON.parse(data.toString());
-      console.log('[Bridge] ElevenLabs msg type:', msg.type);
+      const msg = JSON.parse(rawData.toString());
+      console.log('[Bridge] ElevenLabs type:', msg.type);
 
-      if (msg.type === 'audio' && streamSid) {
-        // ElevenLabs sends base64 PCM — convert to mulaw for Twilio
-        const pcmBuffer = Buffer.from(msg.audio?.chunk || msg.audio, 'base64');
-        const mulawBuffer = linear16ToMulaw(pcmBuffer);
-        const payload = mulawBuffer.toString('base64');
+      if (msg.type === 'conversation_initiation_metadata') {
+        console.log('[Bridge] Conversation ID:', msg.conversation_initiation_metadata_event?.conversation_id);
+      }
 
-        if (twilioWs.readyState === WebSocket.OPEN) {
+      if (msg.type === 'ping') {
+        elevenWs.send(JSON.stringify({
+          type: 'pong',
+          event_id: msg.ping_event?.event_id
+        }));
+        return;
+      }
+
+      if (msg.type === 'audio') {
+        const chunk = msg.audio_event?.audio_base_64 || msg.audio?.chunk || msg.audio;
+        if (!chunk) {
+          console.log('[Bridge] No audio chunk found in:', JSON.stringify(msg).slice(0, 200));
+          return;
+        }
+
+        if (streamSid && twilioWs.readyState === WebSocket.OPEN) {
           twilioWs.send(JSON.stringify({
             event: 'media',
             streamSid,
-            media: { payload },
+            media: { payload: chunk }
           }));
+          console.log('[Bridge] Sent audio to Twilio, chunk length:', chunk.length);
         }
       }
 
@@ -126,39 +100,32 @@ wss.on('connection', async (twilioWs) => {
         }
       }
 
-      if (msg.type === 'ping') {
-        elevenWs.send(JSON.stringify({ type: 'pong', event_id: msg.ping_event?.event_id }));
-      }
-
     } catch (e) {
-      console.error('[Bridge] ElevenLabs message error:', e);
+      console.error('[Bridge] ElevenLabs parse error:', e);
     }
   });
 
   elevenWs.on('close', (code, reason) => {
-    console.log('[Bridge] ElevenLabs WS closed', code, reason?.toString());
+    console.log('[Bridge] ElevenLabs closed:', code, reason?.toString());
     if (twilioWs.readyState === WebSocket.OPEN) twilioWs.close();
   });
 
-  elevenWs.on('error', (err) => console.error('[Bridge] ElevenLabs WS error:', err));
+  elevenWs.on('error', (err) => console.error('[Bridge] ElevenLabs error:', err.message));
 
   // Twilio → ElevenLabs
-  twilioWs.on('message', (data) => {
+  twilioWs.on('message', (rawData) => {
     try {
-      const msg = JSON.parse(data.toString());
+      const msg = JSON.parse(rawData.toString());
 
       if (msg.event === 'start') {
         streamSid = msg.start.streamSid;
-        console.log('[Bridge] Stream started:', streamSid);
+        console.log('[Bridge] Stream SID:', streamSid);
+        console.log('[Bridge] Media format:', JSON.stringify(msg.start.mediaFormat));
       }
 
       if (msg.event === 'media') {
-        // Convert Twilio mulaw to PCM for ElevenLabs
-        const mulawBuffer = Buffer.from(msg.media.payload, 'base64');
-        const pcmBuffer = mulawToLinear16(mulawBuffer);
-        const pcmBase64 = pcmBuffer.toString('base64');
-
-        const audioMsg = JSON.stringify({ user_audio_chunk: pcmBase64 });
+        // Forward raw mulaw audio directly — ElevenLabs handles mulaw 8kHz natively
+        const audioMsg = JSON.stringify({ user_audio_chunk: msg.media.payload });
 
         if (elevenReady && elevenWs.readyState === WebSocket.OPEN) {
           elevenWs.send(audioMsg);
@@ -169,19 +136,20 @@ wss.on('connection', async (twilioWs) => {
 
       if (msg.event === 'stop') {
         console.log('[Bridge] Stream stopped');
-        if (elevenWs && elevenWs.readyState === WebSocket.OPEN) elevenWs.close();
+        if (elevenWs?.readyState === WebSocket.OPEN) elevenWs.close();
       }
+
     } catch (e) {
-      console.error('[Bridge] Twilio message error:', e);
+      console.error('[Bridge] Twilio parse error:', e);
     }
   });
 
   twilioWs.on('close', () => {
-    console.log('[Bridge] Twilio WS closed');
-    if (elevenWs && elevenWs.readyState === WebSocket.OPEN) elevenWs.close();
+    console.log('[Bridge] Twilio disconnected');
+    if (elevenWs?.readyState === WebSocket.OPEN) elevenWs.close();
   });
 
-  twilioWs.on('error', (err) => console.error('[Bridge] Twilio WS error:', err));
+  twilioWs.on('error', (err) => console.error('[Bridge] Twilio error:', err.message));
 });
 
 const PORT = process.env.PORT || 3000;
